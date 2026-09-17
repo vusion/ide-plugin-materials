@@ -118,6 +118,17 @@
           <template #default="scope">
             <template v-if="scope.$index === -1" />
             <div v-else>
+              <span
+                v-if="isMatchedPushStatus(scope.row)"
+                style="margin-right: 10px"
+                >{{ getPushStatusLabel(pushStatus.status) }}</span
+              >
+              <el-link
+                v-if="canShowSyncMirror(scope.row, scope.$index)"
+                @click="syncMirror(scope.row)"
+                style="margin-right: 10px"
+                >同步镜像</el-link
+              >
               <el-link
                 v-if="scope.row.message === '已导出' && needDownload(scope.row)"
                 @click="download(scope.row)"
@@ -125,7 +136,7 @@
                 >下载</el-link
               >
               <el-popover
-                v-else-if="
+                v-if="
                   scope.row.message === '已导出' && !needDownload(scope.row)
                 "
                 placement="bottom"
@@ -156,7 +167,7 @@
                 </template>
               </el-popover>
               <el-link
-                v-else-if="scope.row.message === '已上传'"
+                v-if="scope.row.message === '已上传'"
                 @click="viewOutput(scope.row)"
                 style="margin-right: 10px"
                 >查看</el-link
@@ -206,7 +217,8 @@
 </template>
 
 <script setup>
-import { inject, useAttrs } from "vue";
+import { inject, onMounted, onUnmounted, ref, useAttrs } from "vue";
+import { ElMessage } from "element-plus";
 
 const attrs = useAttrs();
 
@@ -302,6 +314,161 @@ const {
    */
   goGitRepo,
 } = inject("$context");
+
+const PUSH_API_BASE = "http://htyw.lcap.liuy121-lowcode.com";
+const PUSH_STATUS_API = `${PUSH_API_BASE}/api/v1/push/status`;
+const PUSH_HARBOR_API = `${PUSH_API_BASE}/api/v1/push/harbor`;
+const PUSH_STATUS_POLL_INTERVAL = 3000;
+const PUSH_PENDING_STATUS = "PENDING";
+const PUSH_STATUS_LABEL_MAP = {
+  PENDING: "同步中",
+  RUNNING: "同步中",
+  SUCCESS: "同步成功",
+  SUCCESSFUL: "同步成功",
+  FAILED: "同步失败",
+  FAILURE: "同步失败",
+  ERROR: "同步失败",
+};
+
+const appId = window.$data?.app?.id || "";
+/** @type {Vue.ref<{appId:string,jobId:string,name:string,status:string,exportTime:string}|null>} */
+const pushStatus = ref(null);
+const syncMirrorLoading = ref(false);
+let pushStatusPollTimer = null;
+
+const getRowJobId = (row) => row?.jobId || row?.id || "";
+
+const getPushStatusLabel = (status) => {
+  if (!status) {
+    return "-";
+  }
+  return PUSH_STATUS_LABEL_MAP[status] || status;
+};
+
+/** status.jobId 与列表行 jobId 一致时，展示当前推送状态 */
+const isMatchedPushStatus = (row) => {
+  const statusJobId = pushStatus.value?.jobId;
+  const rowJobId = getRowJobId(row);
+  return Boolean(statusJobId && rowJobId && statusJobId === rowJobId);
+};
+
+/**
+ * 仅第一行展示「同步镜像」；
+ * 若第一行正是当前推送记录（jobId 匹配），视为同步中，不展示按钮。
+ */
+const canShowSyncMirror = (row, index) => {
+  return index === 0 && !isMatchedPushStatus(row);
+};
+
+const stopPollingPushStatus = () => {
+  if (pushStatusPollTimer) {
+    clearInterval(pushStatusPollTimer);
+    pushStatusPollTimer = null;
+  }
+};
+
+const fetchPushStatus = async () => {
+  if (!appId) {
+    console.warn("[cust-htyw-sync-mirror] 缺少 appId，跳过推送状态查询");
+    return null;
+  }
+
+  try {
+    const response = await fetch(PUSH_STATUS_API, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ appId }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`查询推送状态失败: ${response.status}`);
+    }
+
+    const data = await response.json();
+    if (!data?.success) {
+      throw new Error(data?.msg || "查询推送状态失败");
+    }
+
+    pushStatus.value = data.result || null;
+    console.log("[cust-htyw-sync-mirror] 推送状态", pushStatus.value);
+    return pushStatus.value;
+  } catch (error) {
+    console.error("[cust-htyw-sync-mirror] 查询推送状态异常", error);
+    return null;
+  }
+};
+
+const startPollingPushStatus = () => {
+  stopPollingPushStatus();
+  pushStatusPollTimer = setInterval(async () => {
+    const status = await fetchPushStatus();
+    if (!status || status.status !== PUSH_PENDING_STATUS) {
+      stopPollingPushStatus();
+      if (status?.status) {
+        console.log("[cust-htyw-sync-mirror] 推送终态", status);
+      }
+    }
+  }, PUSH_STATUS_POLL_INTERVAL);
+};
+
+const syncMirror = async (row) => {
+  const jobId = getRowJobId(row);
+  if (!appId) {
+    ElMessage.warning("缺少 appId，无法同步镜像");
+    return;
+  }
+  if (!jobId) {
+    ElMessage.warning("缺少 jobId，无法同步镜像");
+    return;
+  }
+  if (syncMirrorLoading.value) {
+    return;
+  }
+
+  syncMirrorLoading.value = true;
+  try {
+    const response = await fetch(PUSH_HARBOR_API, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ appId, jobId }),
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!data) {
+      throw new Error(`推送失败: ${response.status}`);
+    }
+
+    // code=200 仅表示已受理，不代表推送完成
+    if (!data.success || data.code !== 200) {
+      ElMessage.error(data.msg || "同步镜像失败");
+      return;
+    }
+
+    ElMessage.success(data.msg || "推送已受理");
+    await fetchPushStatus();
+    startPollingPushStatus();
+  } catch (error) {
+    console.error("[cust-htyw-sync-mirror] 同步镜像异常", error);
+    ElMessage.error(error?.message || "同步镜像失败");
+  } finally {
+    syncMirrorLoading.value = false;
+  }
+};
+
+onMounted(async () => {
+  const status = await fetchPushStatus();
+  if (status?.status === PUSH_PENDING_STATUS) {
+    startPollingPushStatus();
+  }
+});
+
+onUnmounted(() => {
+  stopPollingPushStatus();
+});
 </script>
 
 <style module>
