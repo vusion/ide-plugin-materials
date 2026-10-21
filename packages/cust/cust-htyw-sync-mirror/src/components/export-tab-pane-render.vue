@@ -315,7 +315,7 @@ const {
   goGitRepo,
 } = inject("$context");
 
-const PUSH_API_BASE = "http://htyw.lcap.liuy121-lowcode.com";
+const PUSH_API_BASE = "http://htyw.onealum.com";
 const PUSH_STATUS_API = `${PUSH_API_BASE}/api/v1/push/status`;
 const PUSH_HARBOR_API = `${PUSH_API_BASE}/api/v1/push/harbor`;
 const PUSH_STATUS_POLL_INTERVAL = 3000;

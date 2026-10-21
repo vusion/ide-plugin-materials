@@ -50,7 +50,7 @@
 
 <script setup>
 import { ref } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 
 // 获取应用名称
 const appName =
@@ -80,9 +80,10 @@ const rules = ref({
 const formRef = ref(null);
 const isActive = ref(false);
 const isSubmitting = ref(false);
-const API_BASE_URL = "http://git.gzrsj.rsj.com";
+const API_BASE_URL = "http://git20260831-lcdp.rsj.gz.gov.cn";
 const API_ENDPOINTS = {
   demand: "/rest/getAppInfoById",
+  checkRemote: "/rest/checkHasRemoteCommits",
   push: "/rest/pushGit",
 };
 
@@ -91,7 +92,7 @@ const resetFormState = () => {
   demandList.value = [];
 };
 
-const parsePushResult = (raw) => {
+const parseBooleanResult = (raw) => {
   if (typeof raw === "boolean") {
     return raw;
   }
@@ -104,8 +105,18 @@ const parsePushResult = (raw) => {
       return false;
     }
   }
+  if (raw && typeof raw === "object") {
+    if (typeof raw.data === "boolean") {
+      return raw.data;
+    }
+    if (typeof raw.hasRemoteCommits === "boolean") {
+      return raw.hasRemoteCommits;
+    }
+  }
   return null;
 };
+
+const parsePushResult = parseBooleanResult;
 
 const fetchDemandList = async () => {
   if (!appId) {
@@ -122,10 +133,21 @@ const fetchDemandList = async () => {
     }
 
     const data = await response.json();
-    const list = Array.isArray(data) ? data : [];
+    if (data && typeof data === "object" && !Array.isArray(data) && data.success === false) {
+      ElMessage.error(data.msg || "加载需求列表失败");
+      demandList.value = [];
+      form.value.demandId = "";
+      return;
+    }
+
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.data)
+        ? data.data
+        : [];
     demandList.value = list.map((item) => ({
       id: item.demandId,
-      name: item.demandTitle || item.demandSubtitle || item.demandId,
+      name: item.demandDesc || item.demandTitle || item.demandSubtitle || item.demandId,
     }));
 
     const hasCurrentDemand = demandList.value.some(
@@ -138,6 +160,7 @@ const fetchDemandList = async () => {
     console.error("获取需求列表失败", error);
     demandList.value = [];
     form.value.demandId = "";
+    ElMessage.error(error?.message || "加载需求列表失败");
   }
 };
 
@@ -152,15 +175,67 @@ const onDialogClosed = () => {
   resetFormState();
 };
 
+const checkHasRemoteCommits = async () => {
+  const params = new URLSearchParams({
+    appId: form.value.appId,
+  });
+  const url = `${API_BASE_URL}${API_ENDPOINTS.checkRemote}?${params.toString()}`;
+  const response = await fetch(url, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(`检查远程提交失败: ${response.status}`);
+  }
+
+  const raw = await response.text();
+  let data = raw;
+  try {
+    data = JSON.parse(raw);
+  } catch (error) {
+    // 非 JSON 响应，沿用 text 解析
+  }
+
+  if (data && typeof data === "object" && data.success === false) {
+    throw new Error(data.msg || "检查远程提交失败");
+  }
+
+  const hasRemote = parseBooleanResult(data);
+  if (hasRemote === null) {
+    throw new Error("检查远程提交结果未知");
+  }
+  return hasRemote;
+};
+
 const onSubmit = async () => {
   if (!formRef.value || isSubmitting.value) {
     return;
   }
   try {
     await formRef.value.validate();
+    isSubmitting.value = true;
+    const hasRemoteCommits = await checkHasRemoteCommits();
+    isSubmitting.value = false;
+
+    if (hasRemoteCommits) {
+      await ElMessageBox.confirm(
+        "远程仓库已有提交，是否覆盖？",
+        "二次确认",
+        {
+          confirmButtonText: "确认覆盖",
+          cancelButtonText: "取消",
+          type: "warning",
+        }
+      );
+    }
+
     await pushGit();
   } catch (error) {
-    // 表单未通过校验时不继续提交
+    isSubmitting.value = false;
+    if (error === "cancel" || error === "close") {
+      return;
+    }
+    if (error?.message) {
+      ElMessage.error(error.message);
+    }
+    // 表单未通过校验或用户取消确认时不继续提交
   }
 };
 
@@ -178,15 +253,24 @@ const pushGit = async () => {
     }
 
     const raw = await response.text();
-    let result = parsePushResult(raw);
-    if (result === null) {
-      try {
-        result = parsePushResult(JSON.parse(raw));
-      } catch (error) {
-        // 非 JSON 响应，沿用 text 解析结果
-      }
+    let data = raw;
+    try {
+      data = JSON.parse(raw);
+    } catch (error) {
+      // 非 JSON 响应，沿用 text 解析
     }
 
+    if (data && typeof data === "object" && typeof data.success === "boolean") {
+      if (data.success) {
+        ElMessage.success(data.msg || "推送成功");
+        isActive.value = false;
+      } else {
+        ElMessage.error(data.msg || "推送失败");
+      }
+      return;
+    }
+
+    const result = parsePushResult(data);
     if (result === true) {
       ElMessage.success("推送成功");
       isActive.value = false;

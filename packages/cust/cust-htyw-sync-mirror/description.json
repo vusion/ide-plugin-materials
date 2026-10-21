@@ -1,9 +1,11 @@
 {
-  "default": false,
+  "default": true,
   "symbol": "cust-htyw-sync-mirror",
-  "version": "1.0.0",
-  "ideVersion": "4.4.1",
+  "version": "1.0.1",
+  "ideVersion": "4.5",
   "name": "cust-rsj-code-push",
   "description": "同步镜像",
   "config": "{}"
 }
+
+
