@@ -202,6 +202,90 @@
         >
       </div>
     </div>
+    <!-- 同步镜像 · 选择 Harbor 项目 -->
+    <el-dialog
+      v-model="harborDialogVisible"
+      title="同步镜像 · 选择 Harbor 项目"
+      width="820px"
+      append-to-body
+      destroy-on-close
+      @closed="onHarborDialogClosed"
+    >
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        :class="$style.harborTip"
+        title="请选择镜像要推送到的目标 Harbor 项目。选定后将以该项目的仓库地址与凭据推送本次导出镜像，推送受理后可在列表中轮询同步状态。"
+      />
+      <el-table
+        :data="harborList"
+        v-loading="harborListLoading"
+        highlight-current-row
+        height="360"
+        :class="$style.harborTable"
+        @current-change="onHarborRowSelect"
+        @row-click="onHarborRowSelect"
+      >
+        <el-table-column width="48" align="center">
+          <template #default="{ row }">
+            <el-radio
+              :class="$style.harborRadio"
+              v-model="selectedHarborKey"
+              :label="getHarborRowKey(row)"
+              @change="onHarborRowSelect(row)"
+            />
+          </template>
+        </el-table-column>
+        <el-table-column
+          prop="harborProjectName"
+          label="Harbor 项目名"
+          min-width="160"
+          show-overflow-tooltip
+        />
+        <el-table-column
+          prop="registryAddr"
+          label="仓库服务地址"
+          min-width="220"
+          show-overflow-tooltip
+        />
+        <el-table-column
+          prop="harborUsername"
+          label="登录用户"
+          width="140"
+          show-overflow-tooltip
+        />
+      </el-table>
+      <template #footer>
+        <div :class="$style.harborFooter">
+          <div :class="$style.harborPagination">
+            <span :class="$style.harborRange">{{ harborRangeText }}</span>
+            <el-pagination
+              layout="prev, pager, next"
+              :current-page="harborPage"
+              :page-size="harborPageSize"
+              :total="harborTotal"
+              @current-change="onHarborPageChange"
+            />
+          </div>
+          <div :class="$style.harborActions">
+            <span :class="$style.harborSelectHint">{{
+              selectedHarbor
+                ? `已选择：${selectedHarbor.harborProjectName}`
+                : "未选择项目"
+            }}</span>
+            <el-button
+              type="primary"
+              :loading="syncMirrorLoading"
+              :disabled="!selectedHarbor"
+              @click="confirmSyncMirror"
+            >
+              确认推送
+            </el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
     <!-- 导出源码 -->
     <skeleton-render
       name="views/head/export-source-code/index"
@@ -217,7 +301,7 @@
 </template>
 
 <script setup>
-import { inject, onMounted, onUnmounted, ref, useAttrs } from "vue";
+import { computed, inject, onMounted, onUnmounted, ref, useAttrs } from "vue";
 import { ElMessage } from "element-plus";
 
 const attrs = useAttrs();
@@ -315,11 +399,17 @@ const {
   goGitRepo,
 } = inject("$context");
 
-const PUSH_API_BASE = "http://htyw.onealum.com";
+// const PUSH_API_BASE = "http://htyw.lcap.liuy121-lowcode.com";
+// const PUSH_API_BASE = "https://htyw.lcap.boe401-lowcode.com";
+const PUSH_API_BASE = "http://defaulttenant.lcap.boe401-lowcode.com/";
+//const PUSH_API_BASE = "https://htyw.onealum.com";
 const PUSH_STATUS_API = `${PUSH_API_BASE}/api/v1/push/status`;
 const PUSH_HARBOR_API = `${PUSH_API_BASE}/api/v1/push/harbor`;
+const HARBOR_LIST_API = `${PUSH_API_BASE}/api/v1/harbor/list`;
+const AUTH_CHECK_LOGIN_API = `/api/v1/auth/check/login`;
 const PUSH_STATUS_POLL_INTERVAL = 3000;
 const PUSH_PENDING_STATUS = "PENDING";
+const HARBOR_DEFAULT_PAGE_SIZE = 10;
 const PUSH_STATUS_LABEL_MAP = {
   PENDING: "同步中",
   RUNNING: "同步中",
@@ -336,7 +426,41 @@ const pushStatus = ref(null);
 const syncMirrorLoading = ref(false);
 let pushStatusPollTimer = null;
 
+/** 待推送的导出记录 jobId */
+const pendingSyncJobId = ref("");
+const harborDialogVisible = ref(false);
+const harborListLoading = ref(false);
+const harborList = ref([]);
+const harborTotal = ref(0);
+const harborPage = ref(1);
+const harborPageSize = ref(HARBOR_DEFAULT_PAGE_SIZE);
+/** @type {Vue.ref<object|null>} */
+const selectedHarbor = ref(null);
+const selectedHarborKey = ref("");
+const cachedUserName = ref("");
+
+const harborRangeText = computed(() => {
+  const total = harborTotal.value;
+  if (!total) {
+    return "第 0-0 条 / 共 0 条";
+  }
+  const start = (harborPage.value - 1) * harborPageSize.value + 1;
+  const end = Math.min(harborPage.value * harborPageSize.value, total);
+  return `第 ${start}-${end} 条 / 共 ${total} 条`;
+});
+
 const getRowJobId = (row) => row?.jobId || row?.id || "";
+
+const getHarborRowKey = (row) => {
+  if (!row) {
+    return "";
+  }
+  return [
+    row.harborProjectName || "",
+    row.registryAddr || "",
+    row.harborUsername || "",
+  ].join("|");
+};
 
 const getPushStatusLabel = (status) => {
   if (!status) {
@@ -413,6 +537,112 @@ const startPollingPushStatus = () => {
   }, PUSH_STATUS_POLL_INTERVAL);
 };
 
+/** 从登录校验接口响应中提取 userName（对应 result.accountId） */
+const pickUserName = (data) => {
+  const userId = data?.result?.userId;
+  if (typeof userId === "string" && userId.trim()) {
+    return userId.trim();
+  }
+  return "";
+};
+
+const fetchLoginUserName = async () => {
+  if (cachedUserName.value) {
+    return cachedUserName.value;
+  }
+
+  const response = await fetch(AUTH_CHECK_LOGIN_API);
+  const data = await response.json().catch(() => null);
+  if (!data) {
+    throw new Error(`获取登录信息失败: ${response.status}`);
+  }
+  if (data.success === false || (data.code && data.code !== 200)) {
+    throw new Error(data.msg || "用户未登录或已失效");
+  }
+
+  const userId = pickUserName(data);
+  if (!userId) {
+    throw new Error("登录信息中缺少 userId");
+  }
+  cachedUserName.value = userId;
+  return userId;
+};
+
+const fetchHarborList = async (page = harborPage.value) => {
+  const userId = await fetchLoginUserName();
+  harborListLoading.value = true;
+  try {
+    const response = await fetch(HARBOR_LIST_API, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        userId,
+        page,
+        pageSize: harborPageSize.value,
+      }),
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!data) {
+      throw new Error(`查询 Harbor 列表失败: ${response.status}`);
+    }
+    if (!data.success || data.code !== 200) {
+      throw new Error(data.msg || "查询 Harbor 列表失败");
+    }
+
+    const result = data.result || {};
+    harborList.value = Array.isArray(result.list) ? result.list : [];
+    harborTotal.value = Number(result.total) || 0;
+    harborPage.value = Number(result.page) || page;
+    harborPageSize.value =
+      Number(result.pageSize) || harborPageSize.value || HARBOR_DEFAULT_PAGE_SIZE;
+  } finally {
+    harborListLoading.value = false;
+  }
+};
+
+const onHarborRowSelect = (row) => {
+  if (!row) {
+    return;
+  }
+  selectedHarbor.value = row;
+  selectedHarborKey.value = getHarborRowKey(row);
+};
+
+const onHarborPageChange = async (page) => {
+  try {
+    await fetchHarborList(page);
+  } catch (error) {
+    console.error("[cust-htyw-sync-mirror] Harbor 列表翻页异常", error);
+    ElMessage.error(error?.message || "查询 Harbor 列表失败");
+  }
+};
+
+const resetHarborDialogState = () => {
+  pendingSyncJobId.value = "";
+  harborList.value = [];
+  harborTotal.value = 0;
+  harborPage.value = 1;
+  harborPageSize.value = HARBOR_DEFAULT_PAGE_SIZE;
+  selectedHarbor.value = null;
+  selectedHarborKey.value = "";
+};
+
+const onHarborDialogClosed = () => {
+  resetHarborDialogState();
+};
+
+const hasHarborRequiredFields = (harbor) => {
+  return Boolean(
+    harbor?.harborProjectName &&
+      harbor?.harborUsername &&
+      harbor?.harborPassword &&
+      harbor?.registryAddr
+  );
+};
+
 const syncMirror = async (row) => {
   const jobId = getRowJobId(row);
   if (!appId) {
@@ -421,6 +651,43 @@ const syncMirror = async (row) => {
   }
   if (!jobId) {
     ElMessage.warning("缺少 jobId，无法同步镜像");
+    return;
+  }
+  if (syncMirrorLoading.value || harborListLoading.value) {
+    return;
+  }
+
+  pendingSyncJobId.value = jobId;
+  selectedHarbor.value = null;
+  selectedHarborKey.value = "";
+  harborPage.value = 1;
+
+  try {
+    await fetchHarborList(1);
+    harborDialogVisible.value = true;
+    if (!harborTotal.value) {
+      ElMessage.warning("当前用户暂无关联 Harbor 项目");
+    }
+  } catch (error) {
+    console.error("[cust-htyw-sync-mirror] 打开 Harbor 选择弹窗异常", error);
+    ElMessage.error(error?.message || "查询 Harbor 列表失败");
+    resetHarborDialogState();
+  }
+};
+
+const confirmSyncMirror = async () => {
+  const jobId = pendingSyncJobId.value;
+  const harbor = selectedHarbor.value;
+  if (!appId || !jobId) {
+    ElMessage.warning("缺少 appId 或 jobId，无法同步镜像");
+    return;
+  }
+  if (!harbor) {
+    ElMessage.warning("请先选择 Harbor 项目");
+    return;
+  }
+  if (!hasHarborRequiredFields(harbor)) {
+    ElMessage.warning("所选 Harbor 项目四要素不完整，请重新选择");
     return;
   }
   if (syncMirrorLoading.value) {
@@ -434,7 +701,14 @@ const syncMirror = async (row) => {
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ appId, jobId }),
+      body: JSON.stringify({
+        appId,
+        jobId,
+        harborProjectName: harbor.harborProjectName,
+        harborUsername: harbor.harborUsername,
+        harborPassword: harbor.harborPassword,
+        registryAddr: harbor.registryAddr,
+      }),
     });
 
     const data = await response.json().catch(() => null);
@@ -449,6 +723,7 @@ const syncMirror = async (row) => {
     }
 
     ElMessage.success(data.msg || "推送已受理");
+    harborDialogVisible.value = false;
     await fetchPushStatus();
     startPollingPushStatus();
   } catch (error) {
@@ -527,6 +802,54 @@ onUnmounted(() => {
 }
 .s-table-pagination .el-pager li + li {
   margin-left: 4px;
+}
+
+.harborTip {
+  margin-bottom: 12px;
+}
+
+.harborTable {
+  width: 100%;
+}
+
+.harborRadio :global(.el-radio__label) {
+  display: none;
+}
+
+.harborFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.harborPagination {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+.harborRange {
+  color: #909399;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.harborActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.harborSelectHint {
+  margin-right: 4px;
+  color: #909399;
+  font-size: 13px;
+  white-space: nowrap;
 }
 
 .loading {
