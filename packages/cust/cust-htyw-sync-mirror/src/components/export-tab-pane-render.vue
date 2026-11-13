@@ -1,5 +1,5 @@
 <template>
-  <div v-bind="attrs" :class="$style.root">
+  <div ref="rootRef" v-bind="attrs" :class="$style.root">
     <div :class="$style.container" v-if="exportedRecords.length">
       <div :class="$style.header">
         <el-button type="primary" @click="handleExport">导出应用</el-button>
@@ -114,6 +114,17 @@
             <span v-else>{{ scope.row.createdTime || "-" }}</span>
           </template>
         </el-table-column>
+        <el-table-column
+          prop="version"
+          label="版本"
+          width="100"
+          show-overflow-tooltip
+        >
+          <template #default="scope">
+            <template v-if="scope.$index === -1" />
+            <span v-else>{{ getRowVersion(scope.row) }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="操作">
           <template #default="scope">
             <template v-if="scope.$index === -1" />
@@ -121,7 +132,9 @@
               <span
                 v-if="isMatchedPushStatus(scope.row)"
                 style="margin-right: 10px"
-                >{{ getPushStatusLabel(pushStatus.status) }}</span
+                >{{
+                  getPushStatusLabel(getPushStatusForRow(scope.row)?.status)
+                }}</span
               >
               <el-link
                 v-if="canShowSyncMirror(scope.row, scope.$index)"
@@ -301,10 +314,23 @@
 </template>
 
 <script setup>
-import { computed, inject, onMounted, onUnmounted, ref, useAttrs } from "vue";
+import {
+  computed,
+  inject,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  useAttrs,
+  watch,
+} from "vue";
 import { ElMessage } from "element-plus";
 
 const attrs = useAttrs();
+const rootRef = ref(null);
+/** 外层「导出应用」弹窗默认偏窄，加宽后容纳新增「版本」列 */
+const EXPORT_DIALOG_WIDTH = "1080px";
+let previousExportDialogWidth = "";
 
 const {
   /**
@@ -401,8 +427,8 @@ const {
 
 // const PUSH_API_BASE = "http://htyw.lcap.liuy121-lowcode.com";
 // const PUSH_API_BASE = "https://htyw.lcap.boe401-lowcode.com";
-const PUSH_API_BASE = "http://defaulttenant.lcap.boe401-lowcode.com/";
-//const PUSH_API_BASE = "https://htyw.onealum.com";
+// const PUSH_API_BASE = "http://defaulttenant.lcap.boe401-lowcode.com/";
+const PUSH_API_BASE = "https://htyw.onealum.com";
 const PUSH_STATUS_API = `${PUSH_API_BASE}/api/v1/push/status`;
 const PUSH_HARBOR_API = `${PUSH_API_BASE}/api/v1/push/harbor`;
 const HARBOR_LIST_API = `${PUSH_API_BASE}/api/v1/harbor/list`;
@@ -421,8 +447,8 @@ const PUSH_STATUS_LABEL_MAP = {
 };
 
 const appId = window.$data?.app?.id || "";
-/** @type {Vue.ref<{appId:string,jobId:string,name:string,status:string,exportTime:string}|null>} */
-const pushStatus = ref(null);
+/** @type {Vue.ref<Record<string, {appId:string,jobId:string,name:string,status:string,version?:string,exportTime:string}>>} */
+const pushStatusMap = ref({});
 const syncMirrorLoading = ref(false);
 let pushStatusPollTimer = null;
 
@@ -451,6 +477,11 @@ const harborRangeText = computed(() => {
 
 const getRowJobId = (row) => row?.jobId || row?.id || "";
 
+/** 当前分页列表的 jobIds */
+const getCurrentPageJobIds = () => {
+  return (exportedRecords.value || []).map(getRowJobId).filter(Boolean);
+};
+
 const getHarborRowKey = (row) => {
   if (!row) {
     return "";
@@ -469,19 +500,47 @@ const getPushStatusLabel = (status) => {
   return PUSH_STATUS_LABEL_MAP[status] || status;
 };
 
+const getPushStatusForRow = (row) => {
+  const jobId = getRowJobId(row);
+  return jobId ? pushStatusMap.value[jobId] || null : null;
+};
+
+/** 推送状态接口未返回 version 时展示 - */
+const getRowVersion = (row) => {
+  const version = getPushStatusForRow(row)?.version;
+  return version || "-";
+};
+
 /** status.jobId 与列表行 jobId 一致时，展示当前推送状态 */
-const isMatchedPushStatus = (row) => {
-  const statusJobId = pushStatus.value?.jobId;
-  const rowJobId = getRowJobId(row);
-  return Boolean(statusJobId && rowJobId && statusJobId === rowJobId);
+const isMatchedPushStatus = (row) => Boolean(getPushStatusForRow(row));
+
+const isSyncingStatus = (status) => {
+  return status === PUSH_PENDING_STATUS || status === "RUNNING";
+};
+
+const isFailedStatus = (status) => {
+  return ["FAILED", "FAILURE", "ERROR"].includes(status);
+};
+
+const hasSyncingStatus = (statusList) => {
+  return (statusList || []).some((item) => isSyncingStatus(item?.status));
 };
 
 /**
  * 仅第一行展示「同步镜像」；
- * 若第一行正是当前推送记录（jobId 匹配），视为同步中，不展示按钮。
+ * - 无推送状态：可首次同步
+ * - 同步中 / 同步成功：不展示
+ * - 同步失败：可再次点击同步
  */
 const canShowSyncMirror = (row, index) => {
-  return index === 0 && !isMatchedPushStatus(row);
+  if (index !== 0) {
+    return false;
+  }
+  const status = getPushStatusForRow(row)?.status;
+  if (!status) {
+    return true;
+  }
+  return isFailedStatus(status);
 };
 
 const stopPollingPushStatus = () => {
@@ -494,7 +553,13 @@ const stopPollingPushStatus = () => {
 const fetchPushStatus = async () => {
   if (!appId) {
     console.warn("[cust-htyw-sync-mirror] 缺少 appId，跳过推送状态查询");
-    return null;
+    return [];
+  }
+
+  const jobIds = getCurrentPageJobIds();
+  if (!jobIds.length) {
+    pushStatusMap.value = {};
+    return [];
   }
 
   try {
@@ -503,7 +568,7 @@ const fetchPushStatus = async () => {
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ appId }),
+      body: JSON.stringify({ appId, jobIds }),
     });
 
     if (!response.ok) {
@@ -515,26 +580,46 @@ const fetchPushStatus = async () => {
       throw new Error(data?.msg || "查询推送状态失败");
     }
 
-    pushStatus.value = data.result || null;
-    console.log("[cust-htyw-sync-mirror] 推送状态", pushStatus.value);
-    return pushStatus.value;
+    const list = Array.isArray(data.result)
+      ? data.result
+      : data.result
+        ? [data.result]
+        : [];
+    const nextMap = {};
+    list.forEach((item) => {
+      if (item?.jobId) {
+        nextMap[item.jobId] = item;
+      }
+    });
+    pushStatusMap.value = nextMap;
+    console.log("[cust-htyw-sync-mirror] 推送状态", list);
+    return list;
   } catch (error) {
     console.error("[cust-htyw-sync-mirror] 查询推送状态异常", error);
-    return null;
+    return [];
   }
 };
 
 const startPollingPushStatus = () => {
   stopPollingPushStatus();
   pushStatusPollTimer = setInterval(async () => {
-    const status = await fetchPushStatus();
-    if (!status || status.status !== PUSH_PENDING_STATUS) {
+    const statusList = await fetchPushStatus();
+    if (!hasSyncingStatus(statusList)) {
       stopPollingPushStatus();
-      if (status?.status) {
-        console.log("[cust-htyw-sync-mirror] 推送终态", status);
+      if (statusList.length) {
+        console.log("[cust-htyw-sync-mirror] 推送终态", statusList);
       }
     }
   }, PUSH_STATUS_POLL_INTERVAL);
+};
+
+const refreshPushStatusAndPoll = async () => {
+  stopPollingPushStatus();
+  const statusList = await fetchPushStatus();
+  if (hasSyncingStatus(statusList)) {
+    startPollingPushStatus();
+  }
+  return statusList;
 };
 
 /** 从登录校验接口响应中提取 userName（对应 result.accountId） */
@@ -724,8 +809,7 @@ const confirmSyncMirror = async () => {
 
     ElMessage.success(data.msg || "推送已受理");
     harborDialogVisible.value = false;
-    await fetchPushStatus();
-    startPollingPushStatus();
+    await refreshPushStatusAndPoll();
   } catch (error) {
     console.error("[cust-htyw-sync-mirror] 同步镜像异常", error);
     ElMessage.error(error?.message || "同步镜像失败");
@@ -734,14 +818,42 @@ const confirmSyncMirror = async () => {
   }
 };
 
-onMounted(async () => {
-  const status = await fetchPushStatus();
-  if (status?.status === PUSH_PENDING_STATUS) {
-    startPollingPushStatus();
+/** 分页列表变化时，按当前页 jobIds 重新查询推送状态 */
+watch(
+  exportedRecords,
+  () => {
+    refreshPushStatusAndPoll();
+  },
+  { deep: true, immediate: true }
+);
+
+const getParentExportDialog = () => {
+  return rootRef.value?.closest?.(".el-dialog") || null;
+};
+
+const widenParentExportDialog = () => {
+  const dialog = getParentExportDialog();
+  if (!dialog) {
+    return;
   }
+  previousExportDialogWidth = dialog.style.width || "";
+  dialog.style.width = EXPORT_DIALOG_WIDTH;
+};
+
+const restoreParentExportDialog = () => {
+  const dialog = getParentExportDialog();
+  if (!dialog) {
+    return;
+  }
+  dialog.style.width = previousExportDialogWidth;
+};
+
+onMounted(() => {
+  nextTick(widenParentExportDialog);
 });
 
 onUnmounted(() => {
+  restoreParentExportDialog();
   stopPollingPushStatus();
 });
 </script>
@@ -749,6 +861,7 @@ onUnmounted(() => {
 <style module>
 .root {
   height: 458px;
+  min-width: 1000px;
   overflow: auto;
 }
 
